@@ -6,13 +6,20 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.media.AudioManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.view.View;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 
 public class LockService extends AccessibilityService implements SensorEventListener {
@@ -27,12 +34,18 @@ public class LockService extends AccessibilityService implements SensorEventList
     // so waking a phone that is still lying on the table does not lock it again.
     private boolean armed;
     private long restingSince;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private View blackout;
 
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) start();
-            else stop();
+            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                removeBlackout();
+                start();
+            } else {
+                stop();
+            }
         }
     };
 
@@ -105,8 +118,49 @@ public class LockService extends AccessibilityService implements SensorEventList
         long delay = prefs.getInt("seconds", 2) * 1000L + prefs.getInt("millis", 0);
         if (armed && now - restingSince >= delay) {
             armed = false;
-            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+            lockInstantly();
         }
+    }
+
+    // The system always fades the screen out when locking. Covering it with black first
+    // makes the screen go dark at once, so the fade is not visible.
+    private void lockInstantly() {
+        showBlackout();
+        handler.postDelayed(() -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN), 60);
+        handler.postDelayed(this::removeBlackout, 1200);
+    }
+
+    private void showBlackout() {
+        if (blackout != null) return;
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                PixelFormat.OPAQUE);
+        params.screenBrightness = 0f;
+        params.windowAnimations = 0;
+        if (Build.VERSION.SDK_INT >= 30) {
+            params.setFitInsetsTypes(0);
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        } else {
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        View view = new View(this);
+        view.setBackgroundColor(Color.BLACK);
+        ((WindowManager) getSystemService(WINDOW_SERVICE)).addView(view, params);
+        blackout = view;
+    }
+
+    private void removeBlackout() {
+        if (blackout == null) return;
+        ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(blackout);
+        blackout = null;
     }
 
     private boolean blockedByAudio() {
@@ -127,6 +181,8 @@ public class LockService extends AccessibilityService implements SensorEventList
     @Override
     public boolean onUnbind(Intent intent) {
         stop();
+        handler.removeCallbacksAndMessages(null);
+        removeBlackout();
         unregisterReceiver(screenReceiver);
         return super.onUnbind(intent);
     }
